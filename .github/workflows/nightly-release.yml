@@ -1,0 +1,47 @@
+name: Nightly Release
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+    - cron: '0 5 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Preview release notes without creating tag or GitHub Release
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  pull-requests: read
+
+concurrency:
+  group: nightly-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: Publish nightly SemVer release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=(publish --repo "$GITHUB_REPOSITORY" --summary-file "$GITHUB_STEP_SUMMARY")
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            args+=(--enforce-madrid-hour 6)
+          fi
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          PYTHONPATH=.github/scripts python3 -m release_versioning.cli "${args[@]}" --redact-internal-links
