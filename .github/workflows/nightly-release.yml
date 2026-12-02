@@ -32,6 +32,7 @@ jobs:
           python-version: '3.11'
       - name: Publish nightly SemVer release
         env:
+          PYTHONDONTWRITEBYTECODE: '1'
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           DRY_RUN: ${{ inputs.dry_run }}
