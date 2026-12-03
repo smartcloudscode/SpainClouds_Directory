@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date, datetime
+import json
 import re
+from typing import Any, Literal
 from zoneinfo import ZoneInfo
 
 MADRID_TZ = ZoneInfo("Europe/Madrid")
@@ -27,6 +29,8 @@ _CONVENTIONAL_RE = re.compile(
 _PR_SUFFIX_RE = re.compile(r"\s+\(#\d+\)\s*$")
 _AIRTABLE_URL_RE = re.compile(r"https://airtable\.com/[^\s)\]>\"']+")
 _HTML_COMMENT_RE = re.compile(r"<!--.*?-->", re.DOTALL)
+_DETAILS_BLOCK_RE = re.compile(r"<details>.*?</details>", re.DOTALL | re.IGNORECASE)
+_MANIFEST_RE = re.compile(r"<!--\s*release-changelog-v1\s*\n(.*?)\n-->", re.DOTALL)
 _HEADING_RE = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
 _BREAKING_FOOTER_RE = re.compile(r"^BREAKING[ -]CHANGE:\s*", re.MULTILINE)
 _SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
@@ -37,6 +41,10 @@ _RAW_GITLINK_RE = re.compile(
     r"^:160000\s+160000\s+([0-9a-fA-F]+)\s+([0-9a-fA-F]+)\s+\S+\t(.+)$"
 )
 _ZERO_SHA_RE = re.compile(r"^0+$")
+_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]+\)")
+_DANGLING_MD_LINK_RE = re.compile(r"\[([^\]]+)\]\([^)]*$")
+_LIST_PREFIX_RE = re.compile(r"^(?:[#>*+\-]+\s+)+")
+_LEGACY_REF_RE = re.compile(r"\(\[(?:#(\d+)|`([0-9a-fA-F]+)`)\]\(([^)]+)\)\)")
 
 
 @dataclass(frozen=True)
@@ -99,7 +107,7 @@ class PrMetadata:
 
 @dataclass(frozen=True)
 class ReleaseChange:
-    """Normalized release note entry combining commit and optional PR data."""
+    """Normalized release note entry representing one PR or direct commit."""
 
     sha: str
     commit_type: str
@@ -113,6 +121,8 @@ class ReleaseChange:
     pr_number: int | None
     pr_url: str | None
     author: str
+    source: Literal["pr", "commit"] = "commit"
+    commit_count: int = 1
 
 
 @dataclass(frozen=True)
@@ -141,6 +151,32 @@ class ReleasePlan:
     submodule_diffs: tuple[SubmoduleDiff, ...]
     should_release: bool
     skip_reason: str | None = None
+
+
+def sanitize_single_line(raw: str, max_len: int = 120) -> str:
+    """Normalize text into one clean plain-text line truncated on word boundaries."""
+    if not raw:
+        return ""
+    text = raw.replace("\r\n", " ").replace("\n", " ").replace("\r", " ").replace("\t", " ")
+    text = _MD_LINK_RE.sub(r"\1", text)
+    text = _DANGLING_MD_LINK_RE.sub(r"\1", text)
+    text = text.replace("**", "").replace("__", "").replace("`", "")
+    text = re.sub(r"\s+", " ", text).strip()
+    while True:
+        stripped = _LIST_PREFIX_RE.sub("", text).strip()
+        if stripped == text:
+            break
+        text = stripped
+    if max_len <= 0 or len(text) <= max_len:
+        return text
+    if max_len <= 3:
+        return text[:max_len]
+    cut = text[: max_len - 3]
+    last_space = cut.rfind(" ")
+    if last_space >= max_len // 2:
+        cut = cut[:last_space]
+    cut = cut.rstrip(" ,;:-.")
+    return f"{cut}..." if cut else f"{text[: max_len - 3].rstrip()}..."
 
 
 def parse_conventional_subject(subject: str) -> tuple[str, str | None, bool, str]:
@@ -211,7 +247,7 @@ def extract_markdown_section(body: str, heading: str) -> str:
         end = matches[index + 1].start() if index + 1 < len(matches) else len(normalized)
         section_text = _HTML_COMMENT_RE.sub("", normalized[start:end]).strip()
         for line in section_text.splitlines():
-            clean = line.strip().lstrip("-* ").strip()
+            clean = re.sub(r"^\s*[-*+]\s+", "", line).strip()
             if clean:
                 return clean
     return ""
@@ -240,48 +276,44 @@ def detect_overnight(labels: tuple[str, ...], body: str, head_ref: str) -> bool:
 
 
 def _clean_rollback_note(raw: str) -> str:
-    stripped = raw.strip()
-    if not stripped:
+    sanitized = sanitize_single_line(raw, max_len=160)
+    if not sanitized:
         return ""
-    lowered = stripped.lower()
-    if lowered in {"n/a", "none", "no", "none.", "n/a."}:
+    if sanitized.lower() in {"n/a", "none", "no", "none.", "n/a."}:
         return ""
-    if len(stripped) > 140:
-        return stripped[:137].rstrip() + "..."
-    return stripped
+    return sanitized
 
 
 def _clean_bounded_context(raw: str) -> str:
-    stripped = raw.strip()
-    if not stripped:
-        return ""
-    if len(stripped) > 80:
-        return stripped[:77].rstrip() + "..."
-    return stripped
+    return sanitize_single_line(raw, max_len=80)
 
 
 def build_release_change(
     commit: CommitInfo,
     pr: PrMetadata | None,
     redact_internal_links: bool = False,
+    commit_count: int = 1,
 ) -> ReleaseChange:
     """Normalize a commit and optional PR into a ReleaseChange entry."""
-    source_title = pr.title if pr and pr.title.strip() else commit.subject
-    commit_type, scope, subject_breaking, description = parse_conventional_subject(source_title)
-    combined_body = "\n".join(part for part in (commit.body, pr.body if pr else "") if part)
+    has_pr = pr is not None and pr.number > 0
+    source: Literal["pr", "commit"] = "pr" if has_pr else "commit"
+    source_title = pr.title if has_pr and pr and pr.title.strip() else commit.subject
+    commit_type, scope, subject_breaking, raw_description = parse_conventional_subject(source_title)
+    description = sanitize_single_line(raw_description, max_len=120)
+    combined_body = "\n".join(part for part in (commit.body, pr.body if has_pr and pr else "") if part)
     is_breaking = subject_breaking or has_breaking_footer(combined_body)
     bounded_context = _clean_bounded_context(
-        extract_markdown_section(pr.body if pr else "", "Bounded Context")
+        extract_markdown_section(pr.body if has_pr and pr else "", "Bounded Context")
     )
     rollback_note = _clean_rollback_note(
-        extract_markdown_section(pr.body if pr else "", "Rollback/Side-Effect check")
+        extract_markdown_section(pr.body if has_pr and pr else "", "Rollback/Side-Effect check")
     )
     if redact_internal_links:
         airtable_urls: tuple[str, ...] = ()
     else:
         airtable_urls = extract_airtable_urls(combined_body)
-    labels = pr.labels if pr else ()
-    head_ref = pr.head_ref if pr else ""
+    labels = pr.labels if has_pr and pr else ()
+    head_ref = pr.head_ref if has_pr and pr else ""
     is_overnight = detect_overnight(labels, combined_body, head_ref)
     return ReleaseChange(
         sha=commit.sha,
@@ -293,10 +325,93 @@ def build_release_change(
         bounded_context=bounded_context,
         rollback_note=rollback_note,
         airtable_urls=airtable_urls,
-        pr_number=pr.number if pr else None,
-        pr_url=pr.url if pr else None,
+        pr_number=pr.number if has_pr and pr else None,
+        pr_url=pr.url if has_pr and pr else None,
         author=commit.author,
+        source=source,
+        commit_count=max(1, commit_count),
     )
+
+
+def consolidate_release_changes(
+    commits: list[CommitInfo],
+    pr_by_sha: dict[str, PrMetadata | None],
+    redact_internal_links: bool = False,
+) -> tuple[ReleaseChange, ...]:
+    """Collapse multiple commits belonging to one PR and keep each direct commit."""
+    pr_groups: dict[int, list[CommitInfo]] = {}
+    ordered_items: list[tuple[str, int | CommitInfo]] = []
+    for commit in commits:
+        pr = pr_by_sha.get(commit.sha)
+        if pr is not None and pr.number > 0:
+            if pr.number not in pr_groups:
+                pr_groups[pr.number] = []
+                ordered_items.append(("pr", pr.number))
+            pr_groups[pr.number].append(commit)
+        else:
+            ordered_items.append(("commit", commit))
+
+    consolidated: list[ReleaseChange] = []
+    for kind, ref in ordered_items:
+        if kind == "commit" and isinstance(ref, CommitInfo):
+            consolidated.append(
+                build_release_change(
+                    ref,
+                    None,
+                    redact_internal_links=redact_internal_links,
+                    commit_count=1,
+                )
+            )
+            continue
+        if kind == "pr" and isinstance(ref, int):
+            group = pr_groups[ref]
+            rep_commit = group[0]
+            pr = pr_by_sha.get(rep_commit.sha)
+            base = build_release_change(
+                rep_commit,
+                pr,
+                redact_internal_links=redact_internal_links,
+                commit_count=len(group),
+            )
+            any_breaking = base.is_breaking or any(
+                parse_conventional_subject(c.subject)[2] or has_breaking_footer(c.body)
+                for c in group
+            )
+            any_overnight = base.is_overnight or any(
+                detect_overnight((), c.body, "") for c in group
+            )
+            if redact_internal_links:
+                merged_urls: tuple[str, ...] = ()
+            else:
+                seen_urls: list[str] = []
+                for c in group:
+                    for url in extract_airtable_urls(c.body):
+                        if url not in seen_urls:
+                            seen_urls.append(url)
+                if pr and pr.body:
+                    for url in extract_airtable_urls(pr.body):
+                        if url not in seen_urls:
+                            seen_urls.append(url)
+                merged_urls = tuple(seen_urls)
+            consolidated.append(
+                ReleaseChange(
+                    sha=base.sha,
+                    commit_type=base.commit_type,
+                    scope=base.scope,
+                    description=base.description,
+                    is_breaking=any_breaking,
+                    is_overnight=any_overnight,
+                    bounded_context=base.bounded_context,
+                    rollback_note=base.rollback_note,
+                    airtable_urls=merged_urls,
+                    pr_number=base.pr_number,
+                    pr_url=base.pr_url,
+                    author=base.author,
+                    source="pr",
+                    commit_count=len(group),
+                )
+            )
+    return tuple(consolidated)
 
 
 def parse_gitmodules(content: str) -> dict[str, str]:
@@ -366,31 +481,94 @@ def format_release_title(tag: str, madrid_date: date) -> str:
 
 
 def _format_change_bullet(repo: str, change: ReleaseChange) -> str:
-    parts: list[str] = []
-    if change.is_overnight:
-        parts.append("[Overnight AGY]")
-    prefix = f"**{change.scope}:** " if change.scope else ""
+    if change.commit_type in ("zite", "other"):
+        prefix = ""
+    elif change.scope:
+        prefix = f"`{change.commit_type}({change.scope})`: "
+    else:
+        prefix = f"`{change.commit_type}`: "
     ref = (
         f"[#{change.pr_number}]({change.pr_url})"
         if change.pr_number and change.pr_url
         else f"[`{change.sha[:7]}`](https://github.com/{repo}/commit/{change.sha})"
     )
-    parts.append(f"{prefix}{change.description} ({ref})")
-    meta_bits: list[str] = []
-    if change.bounded_context:
-        meta_bits.append(f"Context: {change.bounded_context}")
+    badges: list[str] = []
+    if change.is_overnight:
+        badges.append("`[Overnight AGY]`")
     if change.airtable_urls:
         links = ", ".join(
             f"[Airtable]({url})" if len(change.airtable_urls) == 1 else f"[Airtable {idx + 1}]({url})"
             for idx, url in enumerate(change.airtable_urls)
         )
-        meta_bits.append(links)
-    if change.rollback_note:
-        meta_bits.append(f"Rollback: {change.rollback_note}")
-    line = "- " + " ".join(parts)
-    if meta_bits:
-        line += " — " + " · ".join(meta_bits)
-    return line
+        badges.append(links)
+    suffix = f" {' · '.join(badges)}" if badges else ""
+    return f"- {prefix}{change.description} ({ref}){suffix}"
+
+
+def _build_manifest_json(
+    repo: str,
+    prev_tag: str | None,
+    next_tag: str,
+    bump_level: str,
+    madrid_date: date,
+    changes: tuple[ReleaseChange, ...] | list[ReleaseChange],
+    submodule_diffs: tuple[SubmoduleDiff, ...] | list[SubmoduleDiff],
+) -> str:
+    pr_count = sum(1 for c in changes if c.source == "pr")
+    commit_count = len(changes) - pr_count
+    overnight_count = sum(1 for c in changes if c.is_overnight)
+    entries = []
+    for item in changes:
+        ref_label = f"#{item.pr_number}" if item.pr_number else item.sha[:7]
+        ref_url = (
+            item.pr_url
+            if item.pr_number and item.pr_url
+            else f"https://github.com/{repo}/commit/{item.sha}"
+        )
+        entries.append(
+            {
+                "source": item.source,
+                "commit_count": item.commit_count,
+                "type": item.commit_type,
+                "scope": item.scope,
+                "summary": item.description,
+                "breaking": item.is_breaking,
+                "overnight": item.is_overnight,
+                "pr_number": item.pr_number,
+                "sha": item.sha[:7],
+                "ref_label": ref_label,
+                "ref_url": ref_url,
+                "airtable_urls": list(item.airtable_urls),
+            }
+        )
+    manifest = {
+        "schema": "release-changelog/v1",
+        "repo": repo,
+        "tag": next_tag,
+        "previous_tag": prev_tag,
+        "date": madrid_date.isoformat(),
+        "bump": bump_level,
+        "counts": {
+            "total": len(changes),
+            "prs": pr_count,
+            "commits": commit_count,
+            "overnight": overnight_count,
+        },
+        "entries": entries,
+        "submodules": [
+            {
+                "path": sub.path,
+                "repo": sub.repo_slug,
+                "old_sha": sub.old_sha[:7],
+                "new_sha": sub.new_sha[:7],
+                "compare_url": sub.compare_url,
+            }
+            for sub in submodule_diffs
+        ],
+    }
+    return json.dumps(manifest, ensure_ascii=False, separators=(",", ":")).replace(
+        "-->", "--\\u003e"
+    )
 
 
 def render_release_notes(
@@ -402,11 +580,24 @@ def render_release_notes(
     changes: tuple[ReleaseChange, ...] | list[ReleaseChange],
     submodule_diffs: tuple[SubmoduleDiff, ...] | list[SubmoduleDiff] = (),
 ) -> str:
-    """Render structured deterministic Markdown release notes."""
+    """Render concise Markdown release notes with a hidden JSON manifest."""
+    total = len(changes)
+    pr_count = sum(1 for c in changes if c.source == "pr")
+    commit_count = total - pr_count
     overnight_count = sum(1 for c in changes if c.is_overnight)
-    other_count = len(changes) - overnight_count
+
+    change_word = "change" if total == 1 else "changes"
+    summary_bits: list[str] = []
+    if pr_count:
+        summary_bits.append(f"{pr_count} {'PR' if pr_count == 1 else 'PRs'}")
+    if commit_count:
+        summary_bits.append(f"{commit_count} {'commit' if commit_count == 1 else 'commits'}")
+    if overnight_count:
+        summary_bits.append(f"{overnight_count} Overnight AGY")
+    breakdown = f" ({' · '.join(summary_bits)})" if summary_bits else ""
+
     lines = [
-        f"**{len(changes)} changes** ({overnight_count} Overnight AGY · {other_count} daytime/sync) · Bump: `{bump_level}` · Date: `{madrid_date.isoformat()}`",
+        f"**{total} {change_word}**{breakdown} · Bump: `{bump_level}` · Date: `{madrid_date.isoformat()}`",
         "",
     ]
 
@@ -427,7 +618,7 @@ def render_release_notes(
             ],
         ),
         (
-            "Other & Zite Sync Updates",
+            "Other & Direct Commits",
             [c for c in changes if not c.is_breaking and c.commit_type in ("zite", "other")],
         ),
     ]
@@ -440,11 +631,27 @@ def render_release_notes(
             lines.append(_format_change_bullet(repo, item))
         lines.append("")
 
+    detail_items = [c for c in changes if c.bounded_context or c.rollback_note]
+    if detail_items:
+        lines.append("<details><summary>Operational details (context & rollback notes)</summary>")
+        lines.append("")
+        for item in detail_items:
+            ref_label = f"#{item.pr_number}" if item.pr_number else item.sha[:7]
+            bits: list[str] = []
+            if item.bounded_context:
+                bits.append(f"Context: {item.bounded_context}")
+            if item.rollback_note:
+                bits.append(f"Rollback: {item.rollback_note}")
+            lines.append(f"- **{ref_label}:** {' · '.join(bits)}")
+        lines.append("")
+        lines.append("</details>")
+        lines.append("")
+
     if submodule_diffs:
         lines.append("## Submodule Updates")
         for sub in submodule_diffs:
             lines.append(
-                f"- `{sub.path}` (`{sub.old_sha[:7]}` → `{sub.new_sha[:7]}`): [compare `{sub.repo_slug}`]({sub.compare_url})"
+                f"- `{sub.path}` (`{sub.old_sha[:7]}` -> `{sub.new_sha[:7]}`): [compare `{sub.repo_slug}`]({sub.compare_url})"
             )
         lines.append("")
 
@@ -452,8 +659,88 @@ def render_release_notes(
         lines.append(
             f"**Full Changelog**: https://github.com/{repo}/compare/{prev_tag}...{next_tag}"
         )
+        lines.append("")
+
+    manifest_json = _build_manifest_json(
+        repo=repo,
+        prev_tag=prev_tag,
+        next_tag=next_tag,
+        bump_level=bump_level,
+        madrid_date=madrid_date,
+        changes=changes,
+        submodule_diffs=submodule_diffs,
+    )
+    lines.append(f"<!-- release-changelog-v1\n{manifest_json}\n-->")
 
     return "\n".join(lines).strip() + "\n"
+
+
+def extract_changelog_manifest(release_body: str) -> dict[str, Any] | None:
+    """Extract the embedded release-changelog-v1 JSON manifest from a release body."""
+    if not release_body:
+        return None
+    match = _MANIFEST_RE.search(release_body)
+    if not match:
+        return None
+    try:
+        parsed = json.loads(match.group(1).strip())
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(parsed, dict) or parsed.get("schema") != "release-changelog/v1":
+        return None
+    return parsed
+
+
+def parse_release_entries(release_body: str) -> list[dict[str, Any]]:
+    """Return structured PR/commit entries from manifest or legacy Markdown bullets."""
+    manifest = extract_changelog_manifest(release_body)
+    if manifest is not None and isinstance(manifest.get("entries"), list):
+        return [entry for entry in manifest["entries"] if isinstance(entry, dict)]
+
+    if not release_body:
+        return []
+    cleaned_body = _HTML_COMMENT_RE.sub("", _DETAILS_BLOCK_RE.sub("", release_body))
+    entries: list[dict[str, Any]] = []
+    in_submodules = False
+    for raw_line in cleaned_body.splitlines():
+        line = raw_line.strip()
+        if line.startswith("## "):
+            in_submodules = line[3:].strip().lower() == "submodule updates"
+            continue
+        if in_submodules or not line.startswith("- "):
+            continue
+        ref_match = _LEGACY_REF_RE.search(line)
+        if not ref_match:
+            continue
+        pr_num_str, sha_str, ref_url = ref_match.group(1), ref_match.group(2), ref_match.group(3)
+        ref_label = f"#{pr_num_str}" if pr_num_str else (sha_str or "")[:7]
+        source = "pr" if pr_num_str else "commit"
+        overnight = "[Overnight AGY]" in line
+        text_part = line[2 : ref_match.start()].replace("[Overnight AGY]", "").strip()
+        scope_match = re.match(r"^\*\*([^:*]+):\*\*\s*(.+)$", text_part)
+        scope: str | None = None
+        if scope_match:
+            scope = scope_match.group(1).strip()
+            summary = scope_match.group(2).strip()
+        else:
+            summary = text_part
+        entries.append(
+            {
+                "source": source,
+                "commit_count": 1,
+                "type": "other",
+                "scope": scope,
+                "summary": sanitize_single_line(summary, 120),
+                "breaking": False,
+                "overnight": overnight,
+                "pr_number": int(pr_num_str) if pr_num_str else None,
+                "sha": sha_str[:7] if sha_str else None,
+                "ref_label": ref_label,
+                "ref_url": ref_url,
+                "airtable_urls": [],
+            }
+        )
+    return entries
 
 
 def compute_release_plan(
@@ -483,13 +770,10 @@ def compute_release_plan(
             skip_reason="no_new_commits",
         )
 
-    changes = tuple(
-        build_release_change(
-            commit,
-            pr_by_sha.get(commit.sha),
-            redact_internal_links=redact_internal_links,
-        )
-        for commit in commits
+    changes = consolidate_release_changes(
+        commits,
+        pr_by_sha,
+        redact_internal_links=redact_internal_links,
     )
     if latest_tag is None:
         next_tag = SemVer(0, 1, 0).format()
