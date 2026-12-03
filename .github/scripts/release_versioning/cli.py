@@ -11,6 +11,7 @@ from typing import Any
 from .adapter import (
     create_github_release,
     fetch_associated_pr,
+    fetch_recent_releases,
     get_head_sha,
     get_submodule_diff_raw,
     list_commits_since,
@@ -213,6 +214,39 @@ def run_bootstrap(
     }
 
 
+def run_recent(repo: str, limit: int = 5, token: str | None = None) -> list[dict[str, Any]]:
+    """Fetch recent GitHub Releases with parsed one-line PR and commit entries."""
+    resolved_token = token or os.getenv("GITHUB_TOKEN", "").strip() or None
+    return fetch_recent_releases(repo, since_utc=None, token=resolved_token, limit=limit)
+
+
+def format_recent_releases_text(releases: list[dict[str, Any]]) -> str:
+    """Format recent releases as compact human-readable lines."""
+    if not releases:
+        return "No releases found."
+    lines: list[str] = []
+    for rel in releases:
+        short_repo = str(rel.get("short_repo") or rel.get("repo") or "repo")
+        tag = str(rel.get("tag") or "")
+        summary_line = str(rel.get("summary_line") or "").replace("**", "").strip()
+        header = f"{short_repo} {tag}".strip()
+        if summary_line:
+            header += f" — {summary_line}"
+        lines.append(header)
+        for entry in rel.get("entries") or []:
+            entry_type = str(entry.get("type") or "")
+            scope = entry.get("scope")
+            prefix = ""
+            if entry_type and entry_type not in ("zite", "other"):
+                prefix = f"{entry_type}({scope}): " if scope else f"{entry_type}: "
+            ref_label = str(entry.get("ref_label") or "")
+            summary = str(entry.get("summary") or "")
+            overnight = " [Overnight AGY]" if entry.get("overnight") else ""
+            ref_part = f" ({ref_label})" if ref_label else ""
+            lines.append(f"  - {prefix}{summary}{ref_part}{overnight}")
+    return "\n".join(lines)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Automated nightly SemVer release CLI")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -240,6 +274,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     val = sub.add_parser("validate-pr-title", help="Validate Conventional Commit PR title")
     val.add_argument("--title", default=None, help="PR title (defaults to PR_TITLE env var)")
+
+    rec = sub.add_parser("recent", help="Read recent GitHub Releases and one-line entries")
+    rec.add_argument("--repo", required=True, help="GitHub owner/repo slug")
+    rec.add_argument("--limit", type=int, default=5, help="Maximum releases to inspect")
+    rec.add_argument("--json", action="store_true", dest="as_json")
 
     return parser
 
@@ -278,6 +317,14 @@ def main(argv: list[str] | None = None) -> int:
             dry_run=args.dry_run,
         )
         print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0
+
+    if args.command == "recent":
+        releases = run_recent(repo=args.repo, limit=max(1, args.limit))
+        if args.as_json:
+            print(json.dumps(releases, indent=2, ensure_ascii=False))
+        else:
+            print(format_recent_releases_text(releases))
         return 0
 
     return 1

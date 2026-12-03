@@ -8,7 +8,13 @@ from typing import Any
 import urllib.error
 import urllib.request
 
-from .domain import CommitInfo, PrMetadata, SemVer
+from .domain import (
+    CommitInfo,
+    PrMetadata,
+    SemVer,
+    extract_changelog_manifest,
+    parse_release_entries,
+)
 
 
 def run_git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
@@ -48,10 +54,10 @@ def list_semver_tags(repo_root: Path) -> list[tuple[SemVer, str]]:
 
 
 def list_commits_since(repo_root: Path, prev_tag: str | None) -> list[CommitInfo]:
-    """List non-merge commits from prev_tag..HEAD (or all reachable commits if None)."""
+    """List first-parent commits on the default branch from prev_tag..HEAD."""
     rev_range = f"{prev_tag}..HEAD" if prev_tag else "HEAD"
     fmt = "%H%x1f%s%x1f%b%x1f%an%x1f%cI%x1e"
-    proc = run_git(repo_root, "log", "--no-merges", f"--format={fmt}", rev_range)
+    proc = run_git(repo_root, "log", "--first-parent", f"--format={fmt}", rev_range)
     if proc.returncode != 0:
         raise RuntimeError(f"git log {rev_range} failed: {proc.stderr.strip()}")
     commits: list[CommitInfo] = []
@@ -226,11 +232,11 @@ def _parse_iso_utc(raw: str) -> datetime | None:
 
 def fetch_recent_releases(
     repo: str,
-    since_utc: datetime,
+    since_utc: datetime | None = None,
     token: str | None = None,
     limit: int = 10,
 ) -> list[dict[str, Any]]:
-    """Fetch non-draft GitHub Releases for repo published at or after since_utc."""
+    """Fetch non-draft GitHub Releases for repo with parsed PR and commit entries."""
     releases_raw: list[dict[str, Any]] = []
     if token:
         url = f"https://api.github.com/repos/{repo}/releases?per_page={limit}"
@@ -256,20 +262,24 @@ def fetch_recent_releases(
         except (FileNotFoundError, OSError, subprocess.SubprocessError, json.JSONDecodeError):
             releases_raw = []
 
-    since_norm = (
-        since_utc.replace(tzinfo=timezone.utc)
-        if since_utc.tzinfo is None
-        else since_utc.astimezone(timezone.utc)
-    )
+    since_norm: datetime | None = None
+    if since_utc is not None:
+        since_norm = (
+            since_utc.replace(tzinfo=timezone.utc)
+            if since_utc.tzinfo is None
+            else since_utc.astimezone(timezone.utc)
+        )
     results: list[dict[str, Any]] = []
     for item in releases_raw:
         if item.get("draft"):
             continue
         published_dt = _parse_iso_utc(str(item.get("published_at") or item.get("created_at") or ""))
-        if published_dt is None or published_dt < since_norm:
+        if since_norm is not None and (published_dt is None or published_dt < since_norm):
             continue
         body_text = str(item.get("body") or "").strip()
         summary_line = body_text.splitlines()[0].strip() if body_text else ""
+        manifest = extract_changelog_manifest(body_text)
+        entries = parse_release_entries(body_text)
         results.append(
             {
                 "repo": repo,
@@ -277,8 +287,10 @@ def fetch_recent_releases(
                 "tag": str(item.get("tag_name") or ""),
                 "name": str(item.get("name") or item.get("tag_name") or ""),
                 "url": str(item.get("html_url") or ""),
-                "published_at": published_dt.isoformat(),
+                "published_at": published_dt.isoformat() if published_dt else "",
                 "summary_line": summary_line,
+                "counts": manifest.get("counts", {}) if manifest else {},
+                "entries": entries,
             }
         )
     return results

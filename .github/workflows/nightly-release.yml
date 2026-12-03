@@ -2,8 +2,8 @@ name: Nightly Release
 
 on:
   schedule:
-    - cron: '0 4 * * *'
-    - cron: '0 5 * * *'
+    - cron: '5 4 * * *'
+    - cron: '5 5 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
