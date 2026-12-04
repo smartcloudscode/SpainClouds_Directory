@@ -13,6 +13,7 @@ from .domain import (
     PrMetadata,
     SemVer,
     extract_changelog_manifest,
+    parse_iso_utc,
     parse_release_entries,
 )
 
@@ -217,17 +218,46 @@ def create_github_release(
     }
 
 
-def _parse_iso_utc(raw: str) -> datetime | None:
-    if not raw:
-        return None
-    normalized = raw.strip().replace("Z", "+00:00")
+def list_github_releases(repo: str, token: str, limit: int = 10) -> list[dict[str, Any]]:
+    """Fetch raw GitHub Releases from REST API, raising RuntimeError on failure."""
+    url = f"https://api.github.com/repos/{repo}/releases?per_page={limit}"
     try:
-        dt = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        resp = _github_json_request(url, token)
+    except urllib.error.HTTPError as err:
+        raise RuntimeError(f"Failed listing releases on {repo}: HTTP {err.code}") from err
+    except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as err:
+        raise RuntimeError(f"Failed listing releases on {repo}: {err}") from err
+    if not isinstance(resp, list):
+        raise RuntimeError(f"Unexpected releases payload for {repo}: expected list")
+    return [item for item in resp if isinstance(item, dict)]
+
+
+def notify_release_webhook(
+    webhook_url: str,
+    payload: dict[str, Any],
+    webhook_secret: str | None = None,
+    timeout: int = 15,
+) -> dict[str, Any]:
+    """Best-effort POST of release notification payload to an authenticated n8n webhook."""
+    target = (webhook_url or "").strip()
+    if not target:
+        return {"sent": False, "reason": "webhook_not_configured"}
+    data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "smartclouds-nightly-release",
+    }
+    secret_value = (webhook_secret or "").strip()
+    if secret_value:
+        headers["X-Release-Webhook-Secret"] = secret_value
+    req = urllib.request.Request(target, data=data, headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return {"sent": True, "status": getattr(resp, "status", 200)}
+    except urllib.error.HTTPError as err:
+        return {"sent": False, "error": f"HTTP {err.code}"}
+    except (urllib.error.URLError, TimeoutError, OSError) as err:
+        return {"sent": False, "error": str(err)}
 
 
 def fetch_recent_releases(
@@ -273,7 +303,7 @@ def fetch_recent_releases(
     for item in releases_raw:
         if item.get("draft"):
             continue
-        published_dt = _parse_iso_utc(str(item.get("published_at") or item.get("created_at") or ""))
+        published_dt = parse_iso_utc(str(item.get("published_at") or item.get("created_at") or ""))
         if since_norm is not None and (published_dt is None or published_dt < since_norm):
             continue
         body_text = str(item.get("body") or "").strip()
@@ -291,6 +321,7 @@ def fetch_recent_releases(
                 "summary_line": summary_line,
                 "counts": manifest.get("counts", {}) if manifest else {},
                 "entries": entries,
+                "submodules": manifest.get("submodules", []) if manifest else [],
             }
         )
     return results
