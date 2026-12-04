@@ -10,6 +10,10 @@ on:
         description: Preview release notes without creating tag or GitHub Release
         type: boolean
         default: false
+      enforce_schedule_guard:
+        description: Apply scheduled 06:00+ Europe/Madrid and once-per-day guards
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -36,11 +40,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           EVENT_NAME: ${{ github.event_name }}
           DRY_RUN: ${{ inputs.dry_run }}
+          ENFORCE_SCHEDULE_GUARD: ${{ inputs.enforce_schedule_guard }}
+          RELEASE_NOTIFY_WEBHOOK_URL: ${{ secrets.RELEASE_NOTIFY_WEBHOOK_URL }}
+          RELEASE_NOTIFY_WEBHOOK_SECRET: ${{ secrets.RELEASE_NOTIFY_WEBHOOK_SECRET }}
         run: |
           set -euo pipefail
           args=(publish --repo "$GITHUB_REPOSITORY" --summary-file "$GITHUB_STEP_SUMMARY")
-          if [ "$EVENT_NAME" = "schedule" ]; then
-            args+=(--enforce-madrid-hour 6)
+          if [ "$EVENT_NAME" = "schedule" ] || [ "$ENFORCE_SCHEDULE_GUARD" = "true" ]; then
+            args+=(--min-madrid-hour 6 --once-per-madrid-day)
           fi
           if [ "$DRY_RUN" = "true" ]; then
             args+=(--dry-run)

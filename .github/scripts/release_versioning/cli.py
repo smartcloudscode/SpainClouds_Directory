@@ -15,17 +15,21 @@ from .adapter import (
     get_head_sha,
     get_submodule_diff_raw,
     list_commits_since,
+    list_github_releases,
     list_semver_tags,
+    notify_release_webhook,
     read_gitmodules,
 )
 from .domain import (
     MADRID_TZ,
     SemVer,
     compute_release_plan,
+    evaluate_schedule_gate,
     format_release_title,
-    is_madrid_target_hour,
+    is_at_or_after_madrid_hour,
     parse_gitmodules,
     parse_submodule_diffs,
+    render_slack_release_message,
     validate_pr_title,
 )
 
@@ -51,7 +55,8 @@ def _write_summary_file(summary_path: str | None, content: str) -> None:
 def run_publish(
     repo: str,
     repo_root: Path,
-    enforce_madrid_hour: int | None = None,
+    min_madrid_hour: int | None = None,
+    once_per_madrid_day: bool = False,
     dry_run: bool = False,
     redact_internal_links: bool = False,
     summary_file: str | None = None,
@@ -61,19 +66,49 @@ def run_publish(
     utc_now = now_utc or datetime.now(timezone.utc)
     madrid_now = utc_now.astimezone(MADRID_TZ)
 
-    if enforce_madrid_hour is not None and not is_madrid_target_hour(utc_now, enforce_madrid_hour):
+    if min_madrid_hour is not None and not is_at_or_after_madrid_hour(utc_now, min_madrid_hour):
         payload = {
             "action": "skipped",
-            "reason": "outside_madrid_target_hour",
+            "reason": "before_madrid_target_hour",
             "madrid_hour": madrid_now.hour,
-            "target_hour": enforce_madrid_hour,
+            "min_hour": min_madrid_hour,
             "repo": repo,
         }
         _write_summary_file(
             summary_file,
-            f"### Nightly Release Skipped (`{repo}`)\nCurrent Europe/Madrid hour `{madrid_now.hour:02d}` != target `{enforce_madrid_hour:02d}`.",
+            f"### Nightly Release Skipped (`{repo}`)\nCurrent Europe/Madrid hour `{madrid_now.hour:02d}` < minimum `{min_madrid_hour:02d}`.",
         )
         return payload
+
+    token = os.getenv("GITHUB_TOKEN", "").strip() or None
+    if once_per_madrid_day:
+        if token:
+            recent_releases = list_github_releases(repo, token, limit=10)
+        elif dry_run:
+            recent_releases = fetch_recent_releases(repo, since_utc=None, token=None, limit=10)
+        else:
+            token = _require_github_token()
+            recent_releases = list_github_releases(repo, token, limit=10)
+        gate = evaluate_schedule_gate(
+            utc_now,
+            min_madrid_hour=min_madrid_hour,
+            once_per_madrid_day=True,
+            recent_releases=recent_releases,
+        )
+        if not gate.allowed:
+            payload = {
+                "action": "skipped",
+                "reason": gate.reason,
+                "madrid_date": madrid_now.date().isoformat(),
+                "existing_tag": gate.existing_tag,
+                "existing_url": gate.existing_url,
+                "repo": repo,
+            }
+            _write_summary_file(
+                summary_file,
+                f"### Nightly Release Skipped (`{repo}`)\nRelease `{gate.existing_tag}` already published for `{madrid_now.date().isoformat()}`.",
+            )
+            return payload
 
     tags = list_semver_tags(repo_root)
     latest_semver = tags[0][0] if tags else None
@@ -81,7 +116,6 @@ def run_publish(
     head_sha = get_head_sha(repo_root)
     commits = list_commits_since(repo_root, latest_tag_name)
 
-    token = os.getenv("GITHUB_TOKEN", "").strip() or None
     pr_by_sha = {
         commit.sha: fetch_associated_pr(repo, commit.sha, token)
         for commit in commits
@@ -116,6 +150,8 @@ def run_publish(
         return payload
 
     if dry_run:
+        preview_url = f"https://github.com/{repo}/releases/tag/{plan.next_tag}"
+        slack_preview = render_slack_release_message(plan, preview_url)
         _write_summary_file(
             summary_file,
             f"### Nightly Release Dry Run: `{plan.release_title}` (`{repo}`)\n\n{plan.release_body}",
@@ -128,6 +164,7 @@ def run_publish(
             "bump_level": plan.bump_level,
             "release_title": plan.release_title,
             "release_body": plan.release_body,
+            "slack_preview": slack_preview,
             "change_count": len(plan.changes),
             "submodule_diff_count": len(plan.submodule_diffs),
             "head_sha": head_sha,
@@ -142,21 +179,56 @@ def run_publish(
         body=plan.release_body,
         token=required_token,
     )
+    release_url = str(created.get("html_url") or "")
+    action = "already_exists" if created.get("already_exists") else "published"
     _write_summary_file(
         summary_file,
-        f"### Published Release: [{plan.release_title}]({created.get('html_url', '')})\n\n{plan.release_body}",
+        f"### Published Release: [{plan.release_title}]({release_url})\n\n{plan.release_body}",
     )
+
+    if action == "published":
+        webhook_url = os.getenv("RELEASE_NOTIFY_WEBHOOK_URL", "").strip()
+        webhook_secret = os.getenv("RELEASE_NOTIFY_WEBHOOK_SECRET", "").strip() or None
+        if webhook_url:
+            slack_text = render_slack_release_message(plan, release_url)
+            slack_notification = notify_release_webhook(
+                webhook_url=webhook_url,
+                payload={
+                    "repo": repo,
+                    "short_repo": repo.split("/", 1)[-1],
+                    "tag": plan.next_tag,
+                    "release_title": plan.release_title,
+                    "release_url": release_url,
+                    "bump_level": plan.bump_level,
+                    "date": madrid_now.date().isoformat(),
+                    "change_count": len(plan.changes),
+                    "submodule_diff_count": len(plan.submodule_diffs),
+                    "slack_text": slack_text,
+                },
+                webhook_secret=webhook_secret,
+            )
+            if not slack_notification.get("sent"):
+                _write_summary_file(
+                    summary_file,
+                    f"Warning: Slack release webhook notification failed ({slack_notification.get('error', 'unknown')}).",
+                )
+        else:
+            slack_notification = {"sent": False, "reason": "webhook_not_configured"}
+    else:
+        slack_notification = {"sent": False, "reason": "already_exists"}
+
     return {
-        "action": "already_exists" if created.get("already_exists") else "published",
+        "action": action,
         "repo": repo,
         "previous_tag": plan.previous_tag,
         "next_tag": plan.next_tag,
         "bump_level": plan.bump_level,
         "release_title": plan.release_title,
-        "url": created.get("html_url", ""),
+        "url": release_url,
         "change_count": len(plan.changes),
         "submodule_diff_count": len(plan.submodule_diffs),
         "head_sha": head_sha,
+        "slack_notification": slack_notification,
     }
 
 
@@ -255,10 +327,15 @@ def build_parser() -> argparse.ArgumentParser:
     pub.add_argument("--repo", required=True, help="GitHub owner/repo slug")
     pub.add_argument("--repo-root", default=".", help="Path to git repository root")
     pub.add_argument(
-        "--enforce-madrid-hour",
+        "--min-madrid-hour",
         type=int,
         default=None,
-        help="Skip unless current Europe/Madrid hour matches this integer (0-23)",
+        help="Skip when current Europe/Madrid hour is before this integer (0-23)",
+    )
+    pub.add_argument(
+        "--once-per-madrid-day",
+        action="store_true",
+        help="Skip if a non-draft GitHub Release already exists for the current Europe/Madrid date",
     )
     pub.add_argument("--dry-run", action="store_true")
     pub.add_argument("--redact-internal-links", action="store_true")
@@ -301,7 +378,8 @@ def main(argv: list[str] | None = None) -> int:
         result = run_publish(
             repo=args.repo,
             repo_root=Path(args.repo_root).resolve(),
-            enforce_madrid_hour=args.enforce_madrid_hour,
+            min_madrid_hour=args.min_madrid_hour,
+            once_per_madrid_day=args.once_per_madrid_day,
             dry_run=args.dry_run,
             redact_internal_links=args.redact_internal_links,
             summary_file=args.summary_file,

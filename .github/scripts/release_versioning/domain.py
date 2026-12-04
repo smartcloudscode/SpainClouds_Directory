@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 import json
 import re
 from typing import Any, Literal
@@ -134,6 +134,16 @@ class SubmoduleDiff:
     old_sha: str
     new_sha: str
     compare_url: str
+
+
+@dataclass(frozen=True)
+class ScheduleGateResult:
+    """Decision from the scheduled release window and daily-dedup guard."""
+
+    allowed: bool
+    reason: str | None = None
+    existing_tag: str | None = None
+    existing_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -469,10 +479,68 @@ def parse_submodule_diffs(raw_diff: str, gitmodules_map: dict[str, str]) -> list
     return diffs
 
 
-def is_madrid_target_hour(now_utc: datetime, target_hour: int = 6) -> bool:
-    """Return True when now_utc converts to target_hour in Europe/Madrid."""
+def parse_iso_utc(raw: str) -> datetime | None:
+    """Parse an ISO-8601 timestamp string into a UTC-aware datetime."""
+    if not raw:
+        return None
+    normalized = raw.strip().replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def is_at_or_after_madrid_hour(now_utc: datetime, min_hour: int = 6) -> bool:
+    """Return True when now_utc converts to at or after min_hour in Europe/Madrid."""
     local_dt = now_utc.astimezone(MADRID_TZ)
-    return local_dt.hour == target_hour
+    return local_dt.hour >= min_hour
+
+
+def find_release_for_madrid_date(
+    releases: list[dict[str, Any]],
+    target_date: date,
+) -> dict[str, Any] | None:
+    """Return the first non-draft release published on target_date in Europe/Madrid."""
+    target_iso = target_date.isoformat()
+    for item in releases:
+        if not isinstance(item, dict) or item.get("draft") is True:
+            continue
+        published_dt = parse_iso_utc(str(item.get("published_at") or item.get("created_at") or ""))
+        if published_dt is not None:
+            if published_dt.astimezone(MADRID_TZ).date() == target_date:
+                return item
+            continue
+        manifest = extract_changelog_manifest(str(item.get("body") or ""))
+        if manifest is not None and manifest.get("date") == target_iso:
+            return item
+    return None
+
+
+def evaluate_schedule_gate(
+    now_utc: datetime,
+    min_madrid_hour: int | None,
+    once_per_madrid_day: bool,
+    recent_releases: list[dict[str, Any]] | None = None,
+) -> ScheduleGateResult:
+    """Evaluate the minimum Madrid hour and once-per-day deduplication guards."""
+    if min_madrid_hour is not None and not is_at_or_after_madrid_hour(now_utc, min_madrid_hour):
+        return ScheduleGateResult(allowed=False, reason="before_madrid_target_hour")
+    if once_per_madrid_day:
+        madrid_date = now_utc.astimezone(MADRID_TZ).date()
+        existing = find_release_for_madrid_date(recent_releases or [], madrid_date)
+        if existing is not None:
+            tag = str(existing.get("tag_name") or existing.get("tag") or "") or None
+            url = str(existing.get("html_url") or existing.get("url") or "") or None
+            return ScheduleGateResult(
+                allowed=False,
+                reason="already_released_today",
+                existing_tag=tag,
+                existing_url=url,
+            )
+    return ScheduleGateResult(allowed=True)
 
 
 def format_release_title(tag: str, madrid_date: date) -> str:
@@ -539,6 +607,7 @@ def _build_manifest_json(
                 "ref_label": ref_label,
                 "ref_url": ref_url,
                 "airtable_urls": list(item.airtable_urls),
+                "rollback_note": item.rollback_note,
             }
         )
     manifest = {
@@ -673,6 +742,81 @@ def render_release_notes(
     lines.append(f"<!-- release-changelog-v1\n{manifest_json}\n-->")
 
     return "\n".join(lines).strip() + "\n"
+
+
+def render_slack_release_message(
+    plan: ReleasePlan,
+    release_url: str,
+    max_entries: int = 12,
+) -> str:
+    """Render a concise Slack mrkdwn release notification with submodules and rollback notes."""
+    short_repo = plan.repo.split("/", 1)[-1]
+    total = len(plan.changes)
+    pr_count = sum(1 for c in plan.changes if c.source == "pr")
+    commit_count = total - pr_count
+    overnight_count = sum(1 for c in plan.changes if c.is_overnight)
+
+    change_word = "change" if total == 1 else "changes"
+    summary_bits: list[str] = []
+    if pr_count:
+        summary_bits.append(f"{pr_count} {'PR' if pr_count == 1 else 'PRs'}")
+    if commit_count:
+        summary_bits.append(f"{commit_count} {'commit' if commit_count == 1 else 'commits'}")
+    if overnight_count:
+        summary_bits.append(f"{overnight_count} Overnight AGY")
+    breakdown = f" ({' · '.join(summary_bits)})" if summary_bits else ""
+
+    title_label = f"{short_repo} {plan.release_title or plan.next_tag}".strip()
+    header_link = f"<{release_url}|{title_label}>" if release_url else f"`{title_label}`"
+    lines = [f"*{header_link}* · {total} {change_word}{breakdown} · Bump: `{plan.bump_level}`"]
+
+    for item in plan.changes[:max_entries]:
+        if item.commit_type in ("zite", "other"):
+            prefix = ""
+        elif item.scope:
+            prefix = f"`{item.commit_type}({item.scope})`: "
+        else:
+            prefix = f"`{item.commit_type}`: "
+        ref = (
+            f"<{item.pr_url}|#{item.pr_number}>"
+            if item.pr_number and item.pr_url
+            else f"<https://github.com/{plan.repo}/commit/{item.sha}|`{item.sha[:7]}`>"
+        )
+        badges: list[str] = []
+        if item.is_overnight:
+            badges.append("`[AGY]`")
+        if item.airtable_urls:
+            links = ", ".join(
+                f"<{url}|Airtable>" if len(item.airtable_urls) == 1 else f"<{url}|Airtable {idx + 1}>"
+                for idx, url in enumerate(item.airtable_urls)
+            )
+            badges.append(links)
+        suffix = f" {' · '.join(badges)}" if badges else ""
+        lines.append(f"• {prefix}{item.description} ({ref}){suffix}")
+
+    if total > max_entries:
+        remaining = total - max_entries
+        more_link = f"<{release_url}|view full release>" if release_url else "view full release"
+        lines.append(f"• ... and {remaining} more ({more_link})")
+
+    if plan.submodule_diffs:
+        lines.append("*Submodule Updates:*")
+        for sub in plan.submodule_diffs:
+            lines.append(
+                f"• `{sub.path}` (<{sub.compare_url}|`{sub.old_sha[:7]}` -> `{sub.new_sha[:7]}`>)"
+            )
+
+    rollback_items = [c for c in plan.changes if c.rollback_note]
+    if rollback_items:
+        lines.append("*Rollback / Ops notes:*")
+        for item in rollback_items[:5]:
+            ref_label = f"#{item.pr_number}" if item.pr_number else item.sha[:7]
+            lines.append(f"• *{ref_label}:* {item.rollback_note}")
+        if len(rollback_items) > 5:
+            extra = len(rollback_items) - 5
+            lines.append(f"• ... and {extra} more rollback notes in release details")
+
+    return "\n".join(lines)
 
 
 def extract_changelog_manifest(release_body: str) -> dict[str, Any] | None:
