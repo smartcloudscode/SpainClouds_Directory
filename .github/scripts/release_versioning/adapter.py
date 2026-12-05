@@ -4,7 +4,8 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import subprocess
-from typing import Any
+import time
+from typing import Any, Callable
 import urllib.error
 import urllib.request
 
@@ -127,15 +128,44 @@ def _github_json_request(
         return json.loads(raw) if raw else {}
 
 
-def fetch_associated_pr(repo: str, sha: str, token: str | None) -> PrMetadata | None:
-    """Lookup the merged PR associated with commit sha, returning None for direct commits."""
+def fetch_associated_pr(
+    repo: str,
+    sha: str,
+    token: str | None,
+    max_attempts: int = 3,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> PrMetadata | None:
+    """Lookup the merged PR associated with commit sha, retrying transient errors and failing closed."""
     if not token or not repo or not sha:
         return None
     url = f"https://api.github.com/repos/{repo}/commits/{sha}/pulls?per_page=20"
-    try:
-        pulls = _github_json_request(url, token)
-    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
-        return None
+    pulls: Any = None
+    last_err: Exception | None = None
+    for attempt in range(1, max(1, max_attempts) + 1):
+        try:
+            pulls = _github_json_request(url, token)
+            last_err = None
+            break
+        except urllib.error.HTTPError as err:
+            if err.code in (404, 422):
+                return None
+            last_err = err
+            if err.code in (429, 500, 502, 503, 504) and attempt < max_attempts:
+                sleep_fn(0.5 * attempt)
+                continue
+            raise RuntimeError(
+                f"Failed resolving PR for commit {sha} on {repo}: HTTP {err.code}"
+            ) from err
+        except (urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as err:
+            last_err = err
+            if attempt < max_attempts:
+                sleep_fn(0.5 * attempt)
+                continue
+            raise RuntimeError(
+                f"Failed resolving PR for commit {sha} on {repo}: {err}"
+            ) from err
+    if last_err is not None:
+        raise RuntimeError(f"Failed resolving PR for commit {sha} on {repo}: {last_err}") from last_err
     if not isinstance(pulls, list) or not pulls:
         return None
     merged_pulls = [p for p in pulls if isinstance(p, dict) and p.get("merged_at")]
@@ -237,8 +267,10 @@ def notify_release_webhook(
     payload: dict[str, Any],
     webhook_secret: str | None = None,
     timeout: int = 15,
+    max_attempts: int = 3,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
-    """Best-effort POST of release notification payload to an authenticated n8n webhook."""
+    """POST release notification to authenticated n8n webhook with retries and JSON ok validation."""
     target = (webhook_url or "").strip()
     if not target:
         return {"sent": False, "reason": "webhook_not_configured"}
@@ -250,14 +282,38 @@ def notify_release_webhook(
     secret_value = (webhook_secret or "").strip()
     if secret_value:
         headers["X-Release-Webhook-Secret"] = secret_value
-    req = urllib.request.Request(target, data=data, headers=headers, method="POST")
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            return {"sent": True, "status": getattr(resp, "status", 200)}
-    except urllib.error.HTTPError as err:
-        return {"sent": False, "error": f"HTTP {err.code}"}
-    except (urllib.error.URLError, TimeoutError, OSError) as err:
-        return {"sent": False, "error": str(err)}
+    last_error = "unknown"
+    for attempt in range(1, max(1, max_attempts) + 1):
+        req = urllib.request.Request(target, data=data, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                status = getattr(resp, "status", 200)
+                raw_body = resp.read().decode("utf-8", errors="replace").strip() if hasattr(resp, "read") else ""
+                if raw_body:
+                    try:
+                        parsed = json.loads(raw_body)
+                    except json.JSONDecodeError:
+                        parsed = None
+                    if isinstance(parsed, dict) and parsed.get("ok") is False:
+                        return {
+                            "sent": False,
+                            "status": status,
+                            "error": str(parsed.get("error") or "webhook_returned_ok_false"),
+                        }
+                return {"sent": True, "status": status}
+        except urllib.error.HTTPError as err:
+            last_error = f"HTTP {err.code}"
+            if err.code in (429, 500, 502, 503, 504) and attempt < max_attempts:
+                sleep_fn(1.0 * attempt)
+                continue
+            return {"sent": False, "error": last_error}
+        except (urllib.error.URLError, TimeoutError, OSError) as err:
+            last_error = str(err)
+            if attempt < max_attempts:
+                sleep_fn(1.0 * attempt)
+                continue
+            return {"sent": False, "error": last_error}
+    return {"sent": False, "error": last_error}
 
 
 def fetch_recent_releases(
@@ -265,18 +321,22 @@ def fetch_recent_releases(
     since_utc: datetime | None = None,
     token: str | None = None,
     limit: int = 10,
+    raise_on_error: bool = False,
 ) -> list[dict[str, Any]]:
-    """Fetch non-draft GitHub Releases for repo with parsed PR and commit entries."""
-    releases_raw: list[dict[str, Any]] = []
+    """Fetch non-draft GitHub Releases for repo with gh api fallback and optional strict errors."""
+    releases_raw: list[dict[str, Any]] | None = None
+    last_error: str | None = None
     if token:
         url = f"https://api.github.com/repos/{repo}/releases?per_page={limit}"
         try:
             resp = _github_json_request(url, token)
             if isinstance(resp, list):
                 releases_raw = [r for r in resp if isinstance(r, dict)]
-        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError):
-            releases_raw = []
-    else:
+            else:
+                last_error = "unexpected_releases_payload"
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, OSError) as err:
+            last_error = str(err)
+    if releases_raw is None:
         try:
             proc = subprocess.run(
                 ["gh", "api", f"repos/{repo}/releases?per_page={limit}"],
@@ -289,8 +349,15 @@ def fetch_recent_releases(
                 parsed = json.loads(proc.stdout)
                 if isinstance(parsed, list):
                     releases_raw = [r for r in parsed if isinstance(r, dict)]
-        except (FileNotFoundError, OSError, subprocess.SubprocessError, json.JSONDecodeError):
-            releases_raw = []
+                    last_error = None
+            else:
+                last_error = (proc.stderr or "").strip() or f"gh_api_exit_{proc.returncode}"
+        except (FileNotFoundError, OSError, subprocess.SubprocessError, json.JSONDecodeError) as err:
+            last_error = str(err)
+    if releases_raw is None:
+        if raise_on_error:
+            raise RuntimeError(f"Failed fetching recent releases for {repo}: {last_error}")
+        return []
 
     since_norm: datetime | None = None
     if since_utc is not None:

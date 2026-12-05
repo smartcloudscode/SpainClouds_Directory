@@ -24,6 +24,7 @@ from .domain import (
     MADRID_TZ,
     SemVer,
     compute_release_plan,
+    escape_slack_mrkdwn,
     evaluate_schedule_gate,
     format_release_title,
     is_at_or_after_madrid_hour,
@@ -286,6 +287,58 @@ def run_bootstrap(
     }
 
 
+def run_notify_latest(
+    repo: str,
+    webhook_url: str | None = None,
+    webhook_secret: str | None = None,
+    token: str | None = None,
+) -> dict[str, Any]:
+    """Replay Slack #releases notification for the latest stable GitHub Release."""
+    resolved_url = (webhook_url if webhook_url is not None else os.getenv("RELEASE_NOTIFY_WEBHOOK_URL", "")).strip()
+    resolved_secret = (
+        webhook_secret if webhook_secret is not None else os.getenv("RELEASE_NOTIFY_WEBHOOK_SECRET", "")
+    ).strip() or None
+    resolved_token = (token if token is not None else os.getenv("GITHUB_TOKEN", "")).strip() or None
+    releases = fetch_recent_releases(repo, since_utc=None, token=resolved_token, limit=5, raise_on_error=True)
+    if not releases:
+        return {"action": "skipped", "reason": "no_releases_found", "repo": repo}
+    latest = releases[0]
+    short_repo = str(latest.get("short_repo") or repo.split("/", 1)[-1])
+    tag = str(latest.get("tag") or "")
+    name = str(latest.get("name") or tag)
+    url = str(latest.get("url") or "")
+    summary_line = escape_slack_mrkdwn(str(latest.get("summary_line") or "").replace("**", "").strip())
+    header = f"*<{url}|{escape_slack_mrkdwn(f'{short_repo} {name}'.strip())}>*"
+    if summary_line:
+        header += f" · {summary_line}"
+    lines = [header]
+    for entry in (latest.get("entries") or [])[:12]:
+        ref_label = str(entry.get("ref_label") or "")
+        ref_url = str(entry.get("ref_url") or "")
+        ref_part = f" (<{ref_url}|{ref_label}>)" if ref_label and ref_url else ""
+        lines.append(f"• {escape_slack_mrkdwn(str(entry.get('summary') or ''))}{ref_part}")
+    slack_text = "\n".join(lines)[:3800]
+    notif = notify_release_webhook(
+        webhook_url=resolved_url,
+        payload={
+            "repo": repo,
+            "short_repo": short_repo,
+            "tag": tag,
+            "release_title": name,
+            "release_url": url,
+            "slack_text": slack_text,
+        },
+        webhook_secret=resolved_secret,
+    )
+    return {
+        "action": "notified" if notif.get("sent") else "notification_failed",
+        "repo": repo,
+        "tag": tag,
+        "url": url,
+        "slack_notification": notif,
+    }
+
+
 def run_recent(repo: str, limit: int = 5, token: str | None = None) -> list[dict[str, Any]]:
     """Fetch recent GitHub Releases with parsed one-line PR and commit entries."""
     resolved_token = token or os.getenv("GITHUB_TOKEN", "").strip() or None
@@ -357,6 +410,9 @@ def build_parser() -> argparse.ArgumentParser:
     rec.add_argument("--limit", type=int, default=5, help="Maximum releases to inspect")
     rec.add_argument("--json", action="store_true", dest="as_json")
 
+    notif = sub.add_parser("notify-latest", help="Replay Slack webhook notification for the latest release")
+    notif.add_argument("--repo", required=True, help="GitHub owner/repo slug")
+
     return parser
 
 
@@ -385,7 +441,24 @@ def main(argv: list[str] | None = None) -> int:
             summary_file=args.summary_file,
         )
         print(json.dumps(result, indent=2, ensure_ascii=False))
+        slack_notif = result.get("slack_notification") or {}
+        if (
+            result.get("action") == "published"
+            and os.getenv("RELEASE_NOTIFY_WEBHOOK_URL", "").strip()
+            and not slack_notif.get("sent")
+        ):
+            print(
+                f"::error::Slack release notification failed for {args.repo} {result.get('next_tag', '')} "
+                f"({slack_notif.get('error', 'unknown')}); replay with notify-latest.",
+                file=sys.stderr,
+            )
+            return 1
         return 0
+
+    if args.command == "notify-latest":
+        result = run_notify_latest(repo=args.repo)
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+        return 0 if (result.get("slack_notification") or {}).get("sent") else 1
 
     if args.command == "bootstrap":
         result = run_bootstrap(
