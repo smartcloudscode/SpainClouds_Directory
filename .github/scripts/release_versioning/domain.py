@@ -263,6 +263,21 @@ def extract_markdown_section(body: str, heading: str) -> str:
     return ""
 
 
+def redact_airtable_urls(text: str) -> str:
+    """Replace internal Airtable URLs in prose with a safe placeholder."""
+    if not text:
+        return ""
+    scrubbed = _AIRTABLE_URL_RE.sub("[redacted-internal-link]", text)
+    return re.sub(r"\s+", " ", scrubbed).strip()
+
+
+def escape_slack_mrkdwn(text: str) -> str:
+    """Escape &, <, and > so user text never breaks Slack mrkdwn links or tags."""
+    if not text:
+        return ""
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 def extract_airtable_urls(text: str) -> tuple[str, ...]:
     """Extract unique Airtable URLs preserving order."""
     if not text:
@@ -319,6 +334,9 @@ def build_release_change(
         extract_markdown_section(pr.body if has_pr and pr else "", "Rollback/Side-Effect check")
     )
     if redact_internal_links:
+        description = redact_airtable_urls(description)
+        bounded_context = redact_airtable_urls(bounded_context)
+        rollback_note = redact_airtable_urls(rollback_note)
         airtable_urls: tuple[str, ...] = ()
     else:
         airtable_urls = extract_airtable_urls(combined_body)
@@ -506,7 +524,7 @@ def find_release_for_madrid_date(
     """Return the first non-draft release published on target_date in Europe/Madrid."""
     target_iso = target_date.isoformat()
     for item in releases:
-        if not isinstance(item, dict) or item.get("draft") is True:
+        if not isinstance(item, dict) or item.get("draft") is True or item.get("prerelease") is True:
             continue
         published_dt = parse_iso_utc(str(item.get("published_at") or item.get("created_at") or ""))
         if published_dt is not None:
@@ -748,8 +766,9 @@ def render_slack_release_message(
     plan: ReleasePlan,
     release_url: str,
     max_entries: int = 12,
+    max_chars: int = 3800,
 ) -> str:
-    """Render a concise Slack mrkdwn release notification with submodules and rollback notes."""
+    """Render a valid Slack mrkdwn release notification bounded under Slack's split limit."""
     short_repo = plan.repo.split("/", 1)[-1]
     total = len(plan.changes)
     pr_count = sum(1 for c in plan.changes if c.source == "pr")
@@ -766,57 +785,72 @@ def render_slack_release_message(
         summary_bits.append(f"{overnight_count} Overnight AGY")
     breakdown = f" ({' · '.join(summary_bits)})" if summary_bits else ""
 
-    title_label = f"{short_repo} {plan.release_title or plan.next_tag}".strip()
+    title_label = escape_slack_mrkdwn(f"{short_repo} {plan.release_title or plan.next_tag}".strip())
     header_link = f"<{release_url}|{title_label}>" if release_url else f"`{title_label}`"
-    lines = [f"*{header_link}* · {total} {change_word}{breakdown} · Bump: `{plan.bump_level}`"]
+    header = f"*{header_link}* · {total} {change_word}{breakdown} · Bump: `{plan.bump_level}`"
 
-    for item in plan.changes[:max_entries]:
-        if item.commit_type in ("zite", "other"):
-            prefix = ""
-        elif item.scope:
-            prefix = f"`{item.commit_type}({item.scope})`: "
-        else:
-            prefix = f"`{item.commit_type}`: "
-        ref = (
-            f"<{item.pr_url}|#{item.pr_number}>"
-            if item.pr_number and item.pr_url
-            else f"<https://github.com/{plan.repo}/commit/{item.sha}|`{item.sha[:7]}`>"
-        )
-        badges: list[str] = []
-        if item.is_overnight:
-            badges.append("`[AGY]`")
-        if item.airtable_urls:
-            links = ", ".join(
-                f"<{url}|Airtable>" if len(item.airtable_urls) == 1 else f"<{url}|Airtable {idx + 1}>"
-                for idx, url in enumerate(item.airtable_urls)
+    def _build(entry_limit: int, rollback_limit: int) -> str:
+        lines = [header]
+        for item in plan.changes[:entry_limit]:
+            if item.commit_type in ("zite", "other"):
+                prefix = ""
+            elif item.scope:
+                prefix = f"`{escape_slack_mrkdwn(item.commit_type)}({escape_slack_mrkdwn(item.scope)})`: "
+            else:
+                prefix = f"`{escape_slack_mrkdwn(item.commit_type)}`: "
+            ref = (
+                f"<{item.pr_url}|#{item.pr_number}>"
+                if item.pr_number and item.pr_url
+                else f"<https://github.com/{plan.repo}/commit/{item.sha}|`{item.sha[:7]}`>"
             )
-            badges.append(links)
-        suffix = f" {' · '.join(badges)}" if badges else ""
-        lines.append(f"• {prefix}{item.description} ({ref}){suffix}")
+            badges: list[str] = []
+            if item.is_overnight:
+                badges.append("`[AGY]`")
+            if item.airtable_urls:
+                links = ", ".join(
+                    f"<{url}|Airtable>" if len(item.airtable_urls) == 1 else f"<{url}|Airtable {idx + 1}>"
+                    for idx, url in enumerate(item.airtable_urls)
+                )
+                badges.append(links)
+            suffix = f" {' · '.join(badges)}" if badges else ""
+            lines.append(f"• {prefix}{escape_slack_mrkdwn(item.description)} ({ref}){suffix}")
 
-    if total > max_entries:
-        remaining = total - max_entries
-        more_link = f"<{release_url}|view full release>" if release_url else "view full release"
-        lines.append(f"• ... and {remaining} more ({more_link})")
+        if total > entry_limit:
+            remaining = total - entry_limit
+            more_link = f"<{release_url}|view full release>" if release_url else "view full release"
+            lines.append(f"• ... and {remaining} more ({more_link})")
 
-    if plan.submodule_diffs:
-        lines.append("*Submodule Updates:*")
-        for sub in plan.submodule_diffs:
-            lines.append(
-                f"• `{sub.path}` (<{sub.compare_url}|`{sub.old_sha[:7]}` -> `{sub.new_sha[:7]}`>)"
-            )
+        if plan.submodule_diffs:
+            lines.append("*Submodule Updates:*")
+            for sub in plan.submodule_diffs:
+                lines.append(
+                    f"• `{escape_slack_mrkdwn(sub.path)}` (<{sub.compare_url}|`{sub.old_sha[:7]}` → `{sub.new_sha[:7]}`>)"
+                )
 
-    rollback_items = [c for c in plan.changes if c.rollback_note]
-    if rollback_items:
-        lines.append("*Rollback / Ops notes:*")
-        for item in rollback_items[:5]:
-            ref_label = f"#{item.pr_number}" if item.pr_number else item.sha[:7]
-            lines.append(f"• *{ref_label}:* {item.rollback_note}")
-        if len(rollback_items) > 5:
-            extra = len(rollback_items) - 5
-            lines.append(f"• ... and {extra} more rollback notes in release details")
+        rollback_items = [c for c in plan.changes if c.rollback_note]
+        if rollback_items and rollback_limit > 0:
+            lines.append("*Rollback / Ops notes:*")
+            for item in rollback_items[:rollback_limit]:
+                ref_label = f"#{item.pr_number}" if item.pr_number else item.sha[:7]
+                lines.append(f"• *{ref_label}:* {escape_slack_mrkdwn(item.rollback_note)}")
+            if len(rollback_items) > rollback_limit:
+                extra = len(rollback_items) - rollback_limit
+                lines.append(f"• ... and {extra} more rollback notes in release details")
+        elif rollback_items:
+            lines.append(f"*Rollback / Ops notes:* {len(rollback_items)} note(s) in release details")
 
-    return "\n".join(lines)
+        return "\n".join(lines)
+
+    rendered = _build(max_entries, 5)
+    if len(rendered) <= max_chars:
+        return rendered
+    for entry_cap, rb_cap in ((max_entries, 2), (8, 2), (6, 1), (4, 0), (3, 0)):
+        rendered = _build(min(max_entries, entry_cap), rb_cap)
+        if len(rendered) <= max_chars:
+            return rendered
+    footer = f"\n… (<{release_url}|view full release>)" if release_url else "\n…"
+    budget = max(120, max_chars - len(footer))
+    return rendered[:budget].rstrip() + footer
 
 
 def extract_changelog_manifest(release_body: str) -> dict[str, Any] | None:
